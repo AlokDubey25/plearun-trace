@@ -197,6 +197,31 @@ class MessyInput(unittest.TestCase):
         self.assertEqual(sniff("ID,Author,Note,Time\n"), "notes")
         self.assertEqual(sniff("hello world"), "unknown")
 
+    def test_hostile_text_does_not_make_loading_slow(self):
+        cues = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n" + "<" * 150000 + "\n\n00:00:03.000 --> 00:00:04.000\n" + "[" * 150000 + "\n"
+        self.write("v.vtt", cues)
+        start = time.time()
+        rec = load_records(self.dir, DAY)
+        self.assertEqual(len(rec.rows), 2)
+        self.assertLess(time.time() - start, 3.0)
+
+    def test_one_huge_csv_field_is_fine(self):
+        self.write("n.csv", "ID,Author,Note,Time\n1,a,\"" + "x" * 500000 + "\",21:16\n2,a,ok,21:17\n")
+        rec = load_records(self.dir, DAY)
+        self.assertEqual(len(rec.rows), 2)
+
+    def test_unterminated_quote_keeps_earlier_rows(self):
+        self.write("n.csv", "ID,Author,Note,Time\n1,a,fine,21:16\n2,a,\"never closed,21:17\n")
+        rec = load_records(self.dir, DAY)
+        self.assertGreaterEqual(len(rec.rows), 1)
+        self.assertEqual(rec.rows[0].fields["text"], "fine")
+
+    def test_deeply_nested_json_is_a_warning_not_a_crash(self):
+        self.write("d.json", "[" * 200000)
+        rec = load_records(self.dir, DAY)
+        self.assertEqual(rec.rows, [])
+        self.assertTrue(rec.warnings)
+
     def test_large_camera_file_loads_fast(self):
         lines = ["#PLEARUN big", "timestamp,device,speed_mph,zone_mph"]
         base = 1772504040000
