@@ -136,6 +136,12 @@ class Speeds(unittest.TestCase):
         c = one("Radar showed 58.5 mph in a posted 45 mph zone.")
         self.assertEqual((c.speed, c.zone), (58.5, 45.0))
 
+    def test_speed_inherits_the_hedge_of_its_sentence_time(self):
+        got = claims("Officer Lee saw it at about 21:14 doing 58 mph.")
+        self.assertTrue([c for c in got if c.type == "speed"][0].approx)
+        got = claims("Officer Lee saw it at 21:14 doing 58 mph.")
+        self.assertFalse([c for c in got if c.type == "speed"][0].approx)
+
     def test_decimal_point_does_not_split_the_sentence(self):
         self.assertEqual(len(split_sentences("It did 58.5 mph. Then it stopped.")), 2)
 

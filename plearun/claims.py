@@ -1,8 +1,8 @@
-"""Pull atomic, checkable claims out of the report text.....
+"""Pull atomic, checkable claims out of the report text (blueprint task T5).
 
-Every claim's `text` is an exact substring of the report (asserted at the end)...
-because the output must quote the claim "as written in the report"...
-The report is data too: nothing in it is ever treated as an instruction...
+Every claim's `text` is an exact substring of the report (asserted at the end),
+because the output must quote the claim "as written in the report".
+The report is data too: nothing in it is ever treated as an instruction.
 
 Claim types:
     time_event   "<something happened> at about 21:14"      -> needs a clock
@@ -147,17 +147,17 @@ def extract_claims(report_text: str, hint_date=None, hint_tz_s: int | None = Non
 
         # clock times: one claim per time, text runs from the clause start to the time
         clause_start = 0
-        first_time = None
+        first_time, first_hedged = None, False
         for m in _TIME.finditer(sent):
             lead = sent[clause_start : m.start()]
             skip = re.match(r"^[\s,;]*(?:and|then|but|while)?\s*", lead)
             a = clause_start + (skip.end() if skip else 0) if clause_start else 0
             text = sent[a : m.end()]
             time = parse_time(m.group(1), hint_date, hint_tz_s)
-            if first_time is None:
-                first_time = time
             lead_hit = _LEAD.search(sent[max(0, m.start() - _LEAD_WINDOW) : m.start()])
             hedged = bool(lead_hit and _HEDGE.search(lead_hit.group(0)))
+            if first_time is None:
+                first_time, first_hedged = time, hedged
             found.append(
                 Claim(text, "time_event", s0 + a, s0 + m.end(), closest_event(sent[a : m.start()]), hedged, time)
             )
@@ -177,7 +177,8 @@ def extract_claims(report_text: str, hint_date=None, hint_tz_s: int | None = Non
         for m in _SPEED.finditer(sent):
             speed_spans.append(m.span())
             found.append(
-                Claim(m.group(0), "speed", s0 + m.start(), s0 + m.end(), None, bool(_HEDGE.search(m.group(0))),
+                Claim(m.group(0), "speed", s0 + m.start(), s0 + m.end(), None,
+                      bool(_HEDGE.search(m.group(0))) or first_hedged,  # "about 21:14" loosens the speed's time window too
                       first_time, speed=float(m.group(1)), zone=float(m.group(2)) if m.group(2) else None)
             )
         for m in _ZONE_ONLY.finditer(sent):

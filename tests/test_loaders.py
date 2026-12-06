@@ -43,11 +43,8 @@ class SampleFiles(unittest.TestCase):
             with open(os.path.join(RECORDS, name), "rb") as fh:
                 text = decode_text(fh.read())
             for r in by_file(self.rec, name):
-                if name == "camera_log.csv" or name == "notes_cp1252.csv":
-                    text_n = text.replace("\r\n", "\n")
-                else:
-                    text_n = text.replace("\r\n", "\n")
-                self.assertIn(r.raw, text_n, f"{name} row {r.row}")
+                # line endings differ between LF and CRLF checkouts, so compare with them normalised
+                self.assertIn(r.raw.replace("\r\n", "\n"), text.replace("\r\n", "\n"), f"{name} row {r.row}")
 
     def test_camera_rows(self):
         cam = by_file(self.rec, "camera_log.csv")
