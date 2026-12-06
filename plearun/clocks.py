@@ -1,4 +1,4 @@
-"""Estimate each source's clock offset from shared events (blueprint task T4).
+"""Estimate each source's clock offset from shared events...
 
 Convention (one sentence to remember):
     offset(source) = what that source's clock reads minus what the reference

@@ -83,7 +83,11 @@ class Evidence:
         self.aligned = {}  # id(row) -> (time on reference clock, uncertainty)
         cameras = []
         for row in rows:
-            for cls in evidence_classes(row):
+            try:
+                classes = evidence_classes(row)
+            except Exception:  # a malformed row is skipped, never fatal
+                continue
+            for cls in classes:
                 self.by_class[cls].append(row)
             if row.kind in ("note", "speech_cue"):
                 self.text_rows.append(row)
@@ -141,7 +145,8 @@ def quote_for(row, how: str = "text"):
 class TimeEval:
     claim: Claim
     problem: str = ""
-    agree: list = field(default_factory=list)  # (|gap|, row)  aligned records that agree
+    agree: list = field(default_factory=list)  # (|gap|, row)  strong aligned records that agree
+    agree_weak: list = field(default_factory=list)  # same, but only a weak camera reading
     far: list = field(default_factory=list)  # (|gap|, row)  strong aligned records far away
     in_between: bool = False
     face_value: bool = False  # an UNALIGNED record agrees if taken at face value
@@ -173,7 +178,7 @@ def evaluate_time(claim: Claim, ev: Evidence) -> TimeEval:
         if a is not None:
             gap, allowed = t - a[0], base + a[1]
             if abs(gap) <= allowed:
-                e.agree.append((abs(gap), row))
+                (e.agree_weak if is_weak(row) else e.agree).append((abs(gap), row))
             elif abs(gap) > CONFLICT_FACTOR * allowed:
                 if not is_weak(row):
                     e.far.append((abs(gap), row))
@@ -189,13 +194,13 @@ def decide_time(e: TimeEval, frame_ok: bool) -> Decision:
     if e.problem:
         return Decision(c, "not_settled", reason=e.problem)
     if e.agree:
-        if e.far:
+        if e.far or e.in_between:  # a more precise record disagrees: do not hide behind the vaguer one
             return Decision(c, "not_settled", reason="aligned records disagree with each other about this event")
         gap, row = min(e.agree, key=lambda x: x[0])
         return Decision(c, "match", row, quote_for(row, "timestamp"),
                         f"{row.source} row {row.row} is {gap:.0f}s from the claim on the aligned clock")
     if e.text_support:
-        if e.far:
+        if e.far or e.in_between:
             return Decision(c, "not_settled", reason="a statement agrees but an aligned record disagrees")
         gap, row, _ = min(e.text_support, key=lambda x: x[0])
         return Decision(c, "match", row, quote_for(row, "text"),
@@ -204,7 +209,9 @@ def decide_time(e: TimeEval, frame_ok: bool) -> Decision:
         gap, row = min(e.far, key=lambda x: x[0])
         return Decision(c, "conflict", row, quote_for(row, "timestamp"),
                         f"{row.source} row {row.row} is {gap:.0f}s away on the aligned clock and the report's clock frame is validated")
-    if e.far and not frame_ok:
+    if e.agree_weak and not e.far:
+        why = "only a camera reading of speed 0 lines up, and that cannot identify this vehicle"
+    elif e.far and not frame_ok:
         why = "a record disagrees, but too few other claims agree with aligned records to trust the report's clock frame"
     elif e.far:
         why = "records disagree in a way that could still be explained by timing"
@@ -225,7 +232,7 @@ def _fmt(x: float) -> str:
 
 
 def decide_speed(c: Claim, ev: Evidence, frame_ok: bool) -> Decision:
-    S, Z = _fmt(c.speed), (_fmt(c.zone) if c.zone is not None else None)
+    S, Z = re.escape(_fmt(c.speed)), (re.escape(_fmt(c.zone)) if c.zone is not None else None)
     pat_s = re.compile(r"(?<![\d.:])%s(?![\d.:])\s*(?:mph|miles per hour|in\s+(?:a|an|the)\s+(?:posted\s+)?\d{2,3})" % S, re.I)
     pat_z = re.compile(r"in\s+(?:a|an|the)\s+(?:posted\s+)?%s\b|\b%s\s*(?:mph\s+)?(?:zone|limit)\b" % (Z, Z), re.I) if Z else None
     text_hit = None
@@ -249,19 +256,26 @@ def decide_speed(c: Claim, ev: Evidence, frame_ok: bool) -> Decision:
         base = TOL_APPROX_S if c.approx else TOL_EXACT_S
         t, w = c.time.utc, base + ev.cam_max_unc
         lo, hi = bisect_left(ev.cam_times, t - w), bisect_right(ev.cam_times, t + w)
-        cands = []
+        scored = []
         for tref, unc, row in ev.cameras[lo:hi]:
             speed = row.fields.get("speed_mph")
-            if speed and abs(t - tref) <= base + unc:
-                cands.append(row)
-        cands = Evidence.distinct(cands)
+            if speed and abs(t - tref) <= base + unc:  # speed 0 is a stopped car, not a travelling one
+                scored.append((abs(t - tref), row))
+        scored.sort(key=lambda x: x[0])
+        cands = Evidence.distinct([r for _, r in scored])  # nearest first, identical repeats merged
+        gaps = {id(r): g for g, r in scored}
         cam_n = len(cands)
-        fits = [r for r in cands if r.fields["speed_mph"] == c.speed
-                and (c.zone is None or r.fields.get("zone_mph") in (None, c.zone))]
-        if len(fits) == 1:
-            cam_support = fits[0]
-        elif cands and not fits and len(cands) == 1:
-            cam_conflict = cands[0]
+
+        def fits(r):
+            return r.fields["speed_mph"] == c.speed and (c.zone is None or r.fields.get("zone_mph") in (None, c.zone))
+
+        if cands:
+            nearest = cands[0]
+            clear = len(cands) == 1 or gaps[id(nearest)] <= 0.5 * gaps[id(cands[1])]
+            if all(fits(r) for r in cands) or (clear and fits(nearest)):
+                cam_support = nearest if fits(nearest) else next(r for r in cands if fits(r))
+            elif len(cands) == 1:
+                cam_conflict = nearest
 
     if cam_support is not None and not cam_conflict:
         return Decision(c, "match", cam_support, quote_for(cam_support, "timestamp"),
@@ -315,18 +329,21 @@ def decide_gap(c: Claim, ev: Evidence) -> Decision:
             pairs.append((e, r, diff, base + unc))
     if not pairs:
         return Decision(c, "not_settled", reason="the two events are on clocks that could not be aligned with each other")
-    close = [p for p in pairs if abs(p[2] - expected) <= p[3]]
-    far = [p for p in pairs if abs(p[2] - expected) > CONFLICT_FACTOR * p[3]]
-    if len(close) == 1:
-        e, r, diff, _ = close[0]
+    def deviation(p):
+        return abs(p[2] - expected)
+
+    close = [p for p in pairs if deviation(p) <= p[3]]
+    far = [p for p in pairs if deviation(p) > CONFLICT_FACTOR * p[3]]
+    if len(close) == len(pairs):  # every way of pairing the events fits (e.g. two sources saw the same events)
+        e, r, diff, _ = min(close, key=deviation)
         return Decision(c, "match", e, quote_for(e, "timestamp"),
                         f"{e.source} row {e.row} and {r.source} row {r.row} are {diff:.0f}s apart (claim {expected:.0f}s)")
-    if close:
-        return Decision(c, "not_settled", reason="several pairs of events fit, so the events cannot be identified")
-    if len(pairs) == 1 and far and not is_weak(pairs[0][0]) and not is_weak(pairs[0][1]):
-        e, r, diff, _ = pairs[0]
+    if len(far) == len(pairs) and not any(is_weak(p[0]) or is_weak(p[1]) for p in pairs):
+        e, r, diff, _ = min(far, key=deviation)
         return Decision(c, "conflict", e, quote_for(e, "timestamp"),
-                        f"the only pair of events is {diff:.0f}s apart; the claim says {expected:.0f}s")
+                        f"every way of pairing the events gives about {diff:.0f}s; the claim says {expected:.0f}s")
+    if close:
+        return Decision(c, "not_settled", reason="some pairings of the events fit and some do not, so they cannot be identified")
     return Decision(c, "not_settled", reason="the gap is off by an amount that timing error could still explain")
 
 
@@ -344,7 +361,9 @@ def decide_all(claims, rows, clocks, hint_date=None, hint_tz_s=None) -> list:
                 evals[id(c)] = evaluate_time(c, ev)
             except Exception:  # never let one claim stop the others
                 evals[id(c)] = TimeEval(c, problem="internal error while reading the evidence")
-    frame_ok = sum(1 for e in evals.values() if e.agree) >= FRAME_CLAIMS_NEEDED
+    # only claims that every aligned record agrees on can vouch for the report's clock frame
+    clean = sum(1 for e in evals.values() if e.agree and not e.far and not e.in_between)
+    frame_ok = clean >= FRAME_CLAIMS_NEEDED
     out = []
     for c in claims:
         try:
