@@ -15,19 +15,21 @@ import csv
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 
 from .models import Row, Time, row_number
 from .timeutil import detect_tz_seconds, parse_time
 
+csv.field_size_limit(min(sys.maxsize, 2**31 - 1))  # default 128 KB would reject one long note
+
 # --------------------------------------------------------------------------
-# text helpers — decode bytes and split lines without surprise splits
+# text helpers
 # --------------------------------------------------------------------------
 
 
 def decode_text(data: bytes) -> str:
-    """Decode bytes with UTF-8 (stripping BOM), UTF-16 BOM, or cp1252 fallback."""
-    # Check BOMs first so we pick the right encoding without guessing later.
+    """UTF-8 first (BOM stripped), else Windows-1252. Never raises."""
     if data.startswith(b"\xef\xbb\xbf"):
         data = data[3:]
     elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -35,26 +37,26 @@ def decode_text(data: bytes) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        # Fall back to Windows-1252 for legacy logs instead of failing.
         return data.decode("cp1252", errors="replace")
 
 
 def split_lines(text: str) -> list[str]:
-    """Split only on CRLF, LF, or CR so str.splitlines edge chars don't split."""
+    """Split on \\r\\n, \\n or \\r only (str.splitlines also splits on odd characters)."""
     return re.split(r"\r\n|\n|\r", text)
 
 
 @dataclass
 class Context:
-    hint_date: object = None  # Incident date hint for bare clock times, or None
-    hint_tz_s: int | None = None  # Assumed UTC offset (seconds) when tz is missing
+    hint_date: object = None  # datetime.date from the report, or None
+    hint_tz_s: int | None = None  # zone assumed for timestamps without one
 
 
 @dataclass
 class Records:
     rows: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
-    files: dict = field(default_factory=dict)  # File name -> detected kind
+    files: dict = field(default_factory=dict)  # file name -> kind
+    hint_tz_s: int | None = None  # zone assumed for timestamps that carry none
 
 
 # --------------------------------------------------------------------------
@@ -63,7 +65,8 @@ class Records:
 
 
 class _LineFeeder:
-    """Feed lines to csv.reader and track consumed line count for raw text."""
+    """Feeds lines to csv.reader and counts how many were consumed, so each
+    record's raw text can be recovered even if a quoted field spans lines."""
 
     def __init__(self, lines):
         self.lines, self.pos = lines, 0
@@ -76,15 +79,15 @@ class _LineFeeder:
             raise StopIteration
         line = self.lines[self.pos]
         self.pos += 1
-        # Append '\n' for csv.reader while keeping original lines untouched in self.lines.
         return line + "\n"
 
 
-def _read_csv(text: str):
-    """Parse header and records while keeping raw multi-line text per record.
+def _read_csv(text: str, warnings=None, file: str = ""):
+    """Return (header_names, [(raw_text, fields_list), ...]).
 
-    Skip leading blank or '#' marker lines before the header, normalize
-    column names, and ignore blank data rows. Return (None, []) if headerless.
+    Lines starting with '#' BEFORE the header are marker lines and skipped.
+    Blank lines are skipped and not counted as rows. Header names are
+    lower-cased and trimmed. Returns (None, []) if there is no header.
     """
     lines = split_lines(text)
     i = 0
@@ -96,19 +99,26 @@ def _read_csv(text: str):
     names = [h.strip().lower() for h in header]
     feeder = _LineFeeder(lines[i + 1 :])
     out, start = [], 0
-    for rec in csv.reader(feeder):
+    reader = csv.reader(feeder)
+    while True:
+        try:
+            rec = next(reader)
+        except StopIteration:
+            break
+        except csv.Error as exc:  # keep what was read before the bad record
+            if warnings is not None:
+                warnings.append(f"{file}: stopped reading at a malformed CSV record ({exc})")
+            break
         end = feeder.pos
-        # Join exact consumed lines so multi-line quoted values keep their raw text.
         raw = "\n".join(feeder.lines[start:end])
         start = end
         if not rec or not "".join(rec).strip():
-            continue  # Skip empty rows without advancing data-row numbering
+            continue  # blank line
         out.append((raw, rec))
     return names, out
 
 
 def _col(names, *aliases):
-    """Find the first matching column index across candidate alias names."""
     for alias in aliases:
         if alias in names:
             return names.index(alias)
@@ -116,7 +126,6 @@ def _col(names, *aliases):
 
 
 def _get(rec, idx):
-    """Return trimmed cell text at idx, or None if missing or blank."""
     if idx is None or idx >= len(rec):
         return None
     value = rec[idx].strip()
@@ -127,22 +136,20 @@ _NUM = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*(?:mph)?\s*$", re.I)
 
 
 def _number(value):
-    """Parse speed/zone values like '58' or '58 mph' into a bounded number."""
+    """'58', '58.0', '58 mph' -> number; anything else (blank, '--') -> None."""
     if value is None:
         return None
     m = _NUM.match(value)
     if not m:
         return None
     x = float(m.group(1))
-    # Reject out-of-range values as non-numbers rather than trusting bad readings.
     if x < 0 or x > 400:
         return None
     return int(x) if x == int(x) else x
 
 
-def load_camera(file: str, text: str, ctx: Context) -> list:
-    """Load camera CSV rows into speed_reading Row objects."""
-    names, records = _read_csv(text)
+def load_camera(file: str, text: str, ctx: Context, warnings=None) -> list:
+    names, records = _read_csv(text, warnings, file)
     if names is None:
         return []
     c_ts = _col(names, "timestamp", "time", "ts")
@@ -172,9 +179,8 @@ def load_camera(file: str, text: str, ctx: Context) -> list:
     return rows
 
 
-def load_notes(file: str, text: str, ctx: Context, source: str = "notes") -> list:
-    """Load notes CSV rows into note Row objects."""
-    names, records = _read_csv(text)
+def load_notes(file: str, text: str, ctx: Context, source: str = "notes", warnings=None) -> list:
+    names, records = _read_csv(text, warnings, file)
     if names is None:
         return []
     c_id = _col(names, "id")
@@ -204,7 +210,7 @@ def load_notes(file: str, text: str, ctx: Context, source: str = "notes") -> lis
 
 
 # --------------------------------------------------------------------------
-# Dispatch JSON — slice raw object text via brace matching and dict order
+# Dispatch JSON: raw text of each event recovered by matching object spans
 # --------------------------------------------------------------------------
 
 _TIME_KEYS = ("logged", "timestamp", "time", "ts", "at", "created")
@@ -212,10 +218,8 @@ _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}]')
 
 
 def _object_spans(text: str) -> list:
-    """Return [start, end) spans for {...} objects in opening-brace order.
-
-    Match quoted strings whole so braces inside strings don't corrupt depth.
-    """
+    """[start, end) of every {...} in the text, in order of opening brace.
+    The regex skips whole strings, so braces inside strings are ignored."""
     spans, stack = [], []
     for m in _JSON_TOKEN.finditer(text):
         token = m.group()
@@ -228,13 +232,12 @@ def _object_spans(text: str) -> list:
 
 
 def _dicts_preorder(obj) -> list:
-    """Collect every dict in parsed JSON in pre-order to match _object_spans."""
+    """Every dict in the parsed JSON, in document order (same order as _object_spans)."""
     out, stack = [], [obj]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
             out.append(item)
-            # Push children in reverse so popping visits them left-to-right.
             stack.extend(reversed(list(item.values())))
         elif isinstance(item, list):
             stack.extend(reversed(item))
@@ -242,7 +245,6 @@ def _dicts_preorder(obj) -> list:
 
 
 def _looks_like_events(lst) -> bool:
-    """Check whether lst is a non-empty list of dicts with at least one time key."""
     return (
         isinstance(lst, list)
         and bool(lst)
@@ -252,7 +254,6 @@ def _looks_like_events(lst) -> bool:
 
 
 def _find_events(obj, depth=0):
-    """Locate the event dict list inside nested JSON up to depth 5."""
     if _looks_like_events(obj):
         return obj
     if depth >= 5:
@@ -268,7 +269,6 @@ def _find_events(obj, depth=0):
 
 
 def load_dispatch(file: str, text: str, ctx: Context, warnings: list, source: str = "dispatch") -> list:
-    """Load dispatch events from JSON into dispatch_event Row objects."""
     data = json.loads(text)
     events = _find_events(data)
     if events is None:
@@ -276,7 +276,6 @@ def load_dispatch(file: str, text: str, ctx: Context, warnings: list, source: st
         return []
     dicts = _dicts_preorder(data)
     spans = _object_spans(text)
-    # Only slice raw text directly when brace spans and parsed dicts line up 1-to-1.
     spans_ok = len(spans) == len(dicts) and all(s[1] is not None for s in spans)
     index_of = {id(d): k for k, d in enumerate(dicts)}
     if not spans_ok:
@@ -306,29 +305,26 @@ def load_dispatch(file: str, text: str, ctx: Context, warnings: list, source: st
 
 
 # --------------------------------------------------------------------------
-# WebVTT transcript — parse cues while tolerating overlaps and out-of-order text
+# WebVTT transcript (cues may overlap and may be out of order)
 # --------------------------------------------------------------------------
 
 _VTT_TS = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$")
 _VTT_TIMING = re.compile(r"^\s*(\S+)\s+-->\s+(\S+)")
-_VTT_TAG = re.compile(r"<[^>]*>")
+_VTT_TAG = re.compile(r"<[^<>]*>")  # no "<" inside, so a run of "<" cannot go quadratic
 _SPEAKER = re.compile(r"^(?:\[[^\]]*\]\s*)*([A-Za-z][^:\[\]]{0,40}):\s*(.*)$")
 
 
 def _vtt_seconds(token: str):
-    """Parse a VTT timestamp token into relative seconds, or None if invalid."""
     m = _VTT_TS.match(token)
     if not m:
         return None
     h, mi, s, ms = int(m.group(1) or 0), int(m.group(2)), int(m.group(3)), m.group(4)
     if mi > 59 or s > 59:
         return None
-    # Pad sub-second digits on the right so '.5' becomes 500 ms, not 5 ms.
     return h * 3600 + mi * 60 + s + int(ms.ljust(3, "0")) / 1000
 
 
 def load_vtt(file: str, text: str, ctx: Context, warnings: list, source: str = "bodycam") -> list:
-    """Load WebVTT cue blocks into speech_cue Row objects."""
     lines = split_lines(text)
     blocks, current = [], []
     for line in lines:
@@ -356,7 +352,6 @@ def load_vtt(file: str, text: str, ctx: Context, warnings: list, source: str = "
             skipped += 1
             continue
         payload = " ".join(ln.strip() for ln in block[t_idx + 1 :])
-        # Strip inline VTT tags before parsing speaker prefixes so tags don't leak.
         clean = _VTT_TAG.sub("", payload).strip()
         sp = _SPEAKER.match(clean)
         rows.append(
@@ -382,18 +377,17 @@ def load_vtt(file: str, text: str, ctx: Context, warnings: list, source: str = "
 
 
 # --------------------------------------------------------------------------
-# Directory loading — sniff format from content and isolate per-file failures
+# Directory loading: decide each file's type by content
 # --------------------------------------------------------------------------
 
 
 def sniff(text: str) -> str:
-    """Detect format ('vtt' | 'json' | 'camera' | 'notes' | 'unknown') from content."""
+    """'vtt' | 'json' | 'camera' | 'notes' | 'unknown', from content only."""
     head = text.lstrip()
     if head.startswith("WEBVTT"):
         return "vtt"
     if head[:1] in ("{", "["):
         return "json"
-    # Sample the first 20k chars so huge CSVs don't slow down format sniffing.
     names, _ = _read_csv(text[:20000] if len(text) > 20000 else text)
     if names:
         has = set(names)
@@ -405,14 +399,13 @@ def sniff(text: str) -> str:
 
 
 def _unique(label: str, taken: set, stem: str) -> str:
-    """Return label if unused, or qualify with ':stem' to keep source names distinct."""
     name = label if label not in taken else f"{label}:{stem}"
     taken.add(name)
     return name
 
 
 def load_records(records_dir: str, hint_date=None) -> Records:
-    """Load readable files in records_dir while recording warnings for bad items."""
+    """Load every readable file in records_dir. Never raises for bad content."""
     result = Records()
     try:
         entries = sorted(e for e in os.listdir(records_dir) if not e.startswith("."))
@@ -430,6 +423,7 @@ def load_records(records_dir: str, hint_date=None) -> Records:
         except OSError as exc:
             result.warnings.append(f"{name}: unreadable ({exc})")
     ctx = Context(hint_date=hint_date, hint_tz_s=detect_tz_seconds(texts.values()))
+    result.hint_tz_s = ctx.hint_tz_s
     taken: set = set()
     for name, text in texts.items():
         kind = sniff(text)
@@ -437,9 +431,9 @@ def load_records(records_dir: str, hint_date=None) -> Records:
         stem = os.path.splitext(name)[0]
         try:
             if kind == "camera":
-                result.rows += load_camera(name, text, ctx)
+                result.rows += load_camera(name, text, ctx, result.warnings)
             elif kind == "notes":
-                result.rows += load_notes(name, text, ctx, _unique("notes", taken, stem))
+                result.rows += load_notes(name, text, ctx, _unique("notes", taken, stem), result.warnings)
             elif kind == "json":
                 result.rows += load_dispatch(name, text, ctx, result.warnings, _unique("dispatch", taken, stem))
             elif kind == "vtt":
@@ -447,6 +441,6 @@ def load_records(records_dir: str, hint_date=None) -> Records:
                 result.rows += load_vtt(name, text, ctx, result.warnings, _unique(label, taken, stem))
             else:
                 result.warnings.append(f"{name}: unrecognised file type, skipped")
-        except Exception as exc:  # Keep one broken file from aborting the rest
+        except Exception as exc:  # one bad file must not stop the others
             result.warnings.append(f"{name}: failed to load as {kind} ({type(exc).__name__}: {exc})")
     return result
