@@ -1,13 +1,15 @@
-"""Estimate each source's clock offset from shared events...
+"""Estimate each source's clock offset from shared events (blueprint task T4).
 
-Different sources don't run on one neat, synchronized clock...
-one log might be off by tens of seconds, another might have a rough timestamp....
-n some entries might be relative or unusable...
-If I compare raw timestamps directly later on...
-normal reporting delays or clock drift can look like false conflicts...
-(for example, making events look out of order when one clock was simply fast or slow)....
+Convention (one sentence to remember):
+    offset(source) = what that source's clock reads minus what the reference
+    clock reads, at the same real instant.
+So to move a source time onto the reference clock:  ref_time = time - offset.
+
+The rule that protects us from false conflicts: a source is aligned only when
+at least MIN_ANCHORS different shared events give the same offset (agreeing to
+within their timing resolution plus CONSISTENCY_S). Otherwise
+it is left UNALIGNED, and later phases must not use it to prove a conflict.
 """
-
 from __future__ import annotations
 
 import re
@@ -30,10 +32,7 @@ _TEXT_PATTERNS = (
     ("stop", re.compile(r"\bstopp(?:ed|ing)\b|\bpull(?:ed|ing)? (?:in|over)\b|\bpulled\b", re.I)),
 )
 
-"""
-Tag each row with shared event classes using fixed rules on dispatch_event types, zero-speed
-speed_reading stops, or regex checks on note / speech_cue text....
-"""
+
 def event_classes(row) -> set:
     """Which shared-event classes a row is evidence for (fixed patterns only)."""
     found = set()
@@ -56,11 +55,9 @@ def event_classes(row) -> set:
                 found.add(name)
     return found
 
-"""
-Build a signature from rounded UTC time, speed, zone, type, and normalized text...
-so identical repeated rows from the same source merge cleanly.
-"""
-def _dup_key(row):
+
+def dup_key(row):
+    """Identical repeats (same time and values) share a key and count once."""
     f = row.fields
     return (
         round(row.time.utc, 1),
@@ -102,9 +99,7 @@ class SourceClock:
     unc_s: float = 0.0
     reason: str = ""
 
-"""
-Shift a row's timestamp onto the reference clock...
-"""
+
 @dataclass
 class ClockReport:
     reference: str | None
@@ -132,9 +127,7 @@ class ClockReport:
             lines.append(f"  pair {p.a} vs {p.b}: {len(p.anchors)} anchor(s) [{events}] -> {verdict}")
         return "\n".join(lines)
 
-"""Keep row.time.usable rows, group them by event class and source....
-drop any source that has more than one distinct row for that class (so I don't guess which one matches).... 
-and create an Anchor for each source pair sharing that class."""
+
 def _collect_anchors(rows) -> list:
     """One anchor per shared event class per pair of sources.
 
@@ -147,7 +140,7 @@ def _collect_anchors(rows) -> list:
         if not row.time.usable:
             continue
         for cls in event_classes(row):
-            per[cls][row.source].setdefault(_dup_key(row), row)
+            per[cls][row.source].setdefault(dup_key(row), row)
     anchors = []
     for cls, by_source in per.items():
         unique = {s: next(iter(d.values())) for s, d in by_source.items() if len(d) == 1}
@@ -159,10 +152,7 @@ def _collect_anchors(rows) -> list:
                 anchors.append(Anchor(cls, a, b, ra, rb, ra.time.utc - rb.time.utc, res, res + EVENT_SLACK_S[cls]))
     return anchors
 
-"""Decide if a pair's anchors are reliable: require at least MIN_ANCHORS (2)....
-check that all anchor offsets agree within combined resolution plus CONSISTENCY_S (30s)....
-reject implausible non-relative offsets past MAX_OFFSET_S (1800s)....
-n take the median offset plus worst-case uncertainty."""
+
 def _judge_pair(a: str, b: str, anchors: list) -> PairResult:
     n = len(anchors)
     if n < MIN_ANCHORS:
@@ -180,9 +170,7 @@ def _judge_pair(a: str, b: str, anchors: list) -> PairResult:
         return PairResult(a, b, anchors, False, reason=f"offset {offset:.0f}s is implausible")
     return PairResult(a, b, anchors, True, offset, unc)
 
-"""Tie the whole thing together: collect anchors, judge pairs, build a graph of trusted offsets...
-BFS-propagate offsets to reachable sources, and mark the rest unaligned
-"""
+
 def estimate_clocks(rows) -> ClockReport:
     sources = sorted({r.source for r in rows})
     anchors = _collect_anchors(rows)
